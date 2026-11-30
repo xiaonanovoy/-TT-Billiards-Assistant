@@ -3,7 +3,11 @@ package com.ttbilliards.assistant
 
 import android.graphics.Bitmap
 import android.graphics.Color
-import kotlin.math.*
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
 
 data class AimLine(
     val startX: Float,
@@ -14,7 +18,7 @@ data class AimLine(
 
 object AimLineDetector {
 
-    private data class Result(
+    private data class Candidate(
         val angle: Double,
         val score: Int
     )
@@ -23,125 +27,169 @@ object AimLineDetector {
         val w = bitmap.width
         val h = bitmap.height
 
-        // 按之前提供的游戏截图进行初步定位
-        val cx = w * 0.424f
-        val cy = h * 0.474f
-        val scale = w / 691f
+        if (w < 100 || h < 100) return null
 
+        // 根据之前提供的游戏截图初步定位母球
+        val cx = w * 0.424
+        val cy = h * 0.474
+
+        val scale = w / 691.0
+
+        // 搜索范围：从母球附近向外
         val minRadius = (25 * scale).toInt().coerceAtLeast(8)
         val maxRadius = (210 * scale).toInt().coerceAtLeast(40)
 
-        var best: Result? = null
+        var best: Candidate? = null
 
-        // 搜索360度方向
-        for (degree in 0 until 360 step 1) {
-            val a = Math.toRadians(degree.toDouble())
-            val dx = cos(a)
-            val dy = sin(a)
+        // 搜索各个方向
+        for (degree in 0 until 360) {
+            val angle = Math.toRadians(degree.toDouble())
+            val dx = cos(angle)
+            val dy = sin(angle)
 
             var runs = 0
+            var gaps = 0
+            var shortSegments = 0
+            var longSegments = 0
             var currentRun = 0
-            var longestRun = 0
-            var shortRunScore = 0
-            var previousWhite = false
-            var gap = 0
-            var validGaps = 0
+            var currentGap = 0
+            var totalWhite = 0
 
-            var r = minRadius
-            while (r <= maxRadius) {
-                var found = false
+            fun finishRun() {
+                if (currentRun > 0) {
+                    runs++
+                    totalWhite += currentRun
 
-                // 横向检查几像素，容忍细线偏移
+                    if (currentRun in 2..18) {
+                        shortSegments++
+                    } else if (currentRun > 28) {
+                        longSegments++
+                    }
+                }
+                currentRun = 0
+            }
+
+            fun finishGap() {
+                if (currentGap in 3..35) {
+                    gaps++
+                }
+                currentGap = 0
+            }
+
+            var radius = minRadius
+
+            while (radius <= maxRadius) {
+                var whiteFound = false
+
+                // 检查线段附近的多个像素，容忍轻微偏移
                 for (offset in -2..2) {
-                    val x = (cx + dx * r - dy * offset * scale).toInt()
-                    val y = (cy + dy * r + dx * offset * scale).toInt()
+                    val px = (
+                        cx + dx * radius -
+                            dy * offset * scale
+                    ).toInt()
 
-                    if (x in 0 until w && y in 0 until h) {
-                        val c = bitmap.getPixel(x, y)
-                        val red = Color.red(c)
-                        val green = Color.green(c)
-                        val blue = Color.blue(c)
+                    val py = (
+                        cy + dy * radius +
+                            dx * offset * scale
+                    ).toInt()
 
-                        if (red > 175 && green > 175 && blue > 175 &&
-                            abs(red - green) < 55 &&
-                            abs(green - blue) < 55
-                        ) {
-                            found = true
-                            break
-                        }
+                    if (px !in 0 until w || py !in 0 until h) {
+                        continue
+                    }
+
+                    val color = bitmap.getPixel(px, py)
+                    val red = Color.red(color)
+                    val green = Color.green(color)
+                    val blue = Color.blue(color)
+
+                    val isWhite =
+                        red > 180 &&
+                        green > 180 &&
+                        blue > 180 &&
+                        abs(red - green) < 50 &&
+                        abs(green - blue) < 50
+
+                    if (isWhite) {
+                        whiteFound = true
+                        break
                     }
                 }
 
-                if (found) {
-                    if (!previousWhite && gap in 3..35) {
-                        validGaps++
+                if (whiteFound) {
+                    if (currentGap > 0) {
+                        finishGap()
                     }
                     currentRun++
-                    gap = 0
                 } else {
-                    if (previousWhite && currentRun > 0) {
-                        runs++
-                        longestRun = max(longestRun, currentRun)
-
-                        if (currentRun in 2..18) {
-                            shortRunScore += 10
-                        } else if (currentRun > 30) {
-                            shortRunScore -= 25
-                        }
+                    if (currentRun > 0) {
+                        finishRun()
                     }
-                    currentRun = 0
-                    gap++
+                    currentGap++
                 }
 
-                previousWhite = found
-                r += 2
+                radius += 2
             }
 
-            if (currentRun > 0) {
-                runs++
-                longestRun = max(longestRun, currentRun)
-                if (currentRun in 2..18) {
-                    shortRunScore += 10
+            finishRun()
+
+            val score =
+                shortSegments * 12 +
+                gaps * 9 +
+                min(totalWhite, 100) / 5 -
+                longSegments * 25
+
+            // 至少需要两段短线和一个间隔
+            if (shortSegments >= 2 && gaps >= 1) {
+                if (best == null || score > best.score) {
+                    best = Candidate(angle, score)
                 }
-            }
-
-            // 多段短线和间隔越明显，得分越高
-            val score = shortRunScore + validGaps * 8 + runs * 3 -
-                if (longestRun > 35) 60 else 0
-
-            if (runs >= 2 && validGaps >= 1 &&
-                (best == null || score > best!!.score)
-            ) {
-                best = Result(a, score)
             }
         }
 
         val result = best ?: return null
-        if (result.score < 25) return null
 
-        val dx = cos(result.angle).toFloat()
-        val dy = sin(result.angle).toFloat()
+        // 置信度不足时不画线，避免错误方向
+        if (result.score < 30) return null
 
-        // 球桌边界，按屏幕比例估算
-        val left = w * 0.195f
-        val right = w * 0.81f
-        val top = h * 0.31f
-        val bottom = h * 0.81f
+        val dx = cos(result.angle)
+        val dy = sin(result.angle)
 
-        var distance = Float.MAX_VALUE
+        // 球桌边缘的初步比例范围
+        val left = w * 0.195
+        val right = w * 0.81
+        val top = h * 0.31
+        val bottom = h * 0.81
 
-        if (dx > 0) distance = min(distance, (right - cx) / dx)
-        if (dx < 0) distance = min(distance, (left - cx) / dx)
-        if (dy > 0) distance = min(distance, (bottom - cy) / dy)
-        if (dy < 0) distance = min(distance, (top - cy) / dy)
+        var distance = Double.POSITIVE_INFINITY
 
-        if (!distance.isFinite() || distance <= 0) return null
+        if (dx > 0.0001) {
+            distance = min(distance, (right - cx) / dx)
+        }
+
+        if (dx < -0.0001) {
+            distance = min(distance, (left - cx) / dx)
+        }
+
+        if (dy > 0.0001) {
+            distance = min(distance, (bottom - cy) / dy)
+        }
+
+        if (dy < -0.0001) {
+            distance = min(distance, (top - cy) / dy)
+        }
+
+        if (!distance.isFinite() || distance <= 0) {
+            return null
+        }
+
+        val endX = cx + dx * distance
+        val endY = cy + dy * distance
 
         return AimLine(
-            cx,
-            cy,
-            cx + dx * distance,
-            cy + dy * distance
+            startX = cx.toFloat(),
+            startY = cy.toFloat(),
+            endX = endX.toFloat(),
+            endY = endY.toFloat()
         )
     }
 }
