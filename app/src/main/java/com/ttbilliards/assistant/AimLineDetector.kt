@@ -3,11 +3,10 @@ package com.ttbilliards.assistant
 
 import android.graphics.Bitmap
 import android.graphics.Color
-import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
-import kotlin.math.sqrt
-import kotlin.math.roundToInt
 
 data class AimLine(
     val startX: Float,
@@ -18,136 +17,60 @@ data class AimLine(
 
 object AimLineDetector {
 
-    private data class Point(
-        val x: Int,
-        val y: Int
-    )
-
     fun detect(bitmap: Bitmap): AimLine? {
-        val width = bitmap.width
-        val height = bitmap.height
+        val w = bitmap.width
+        val h = bitmap.height
 
-        // 只分析球桌大致所在区域
-        val left = (width * 0.18f).toInt()
-        val right = (width * 0.82f).toInt()
-        val top = (height * 0.30f).toInt()
-        val bottom = (height * 0.82f).toInt()
+        // 限定球桌内部，排除屏幕外围 UI
+        val left = (w * 0.20f).toInt()
+        val right = (w * 0.80f).toInt()
+        val top = (h * 0.31f).toInt()
+        val bottom = (h * 0.81f).toInt()
 
-        val points = ArrayList<Point>()
+        val points = ArrayList<Pair<Float, Float>>()
 
-        // 缩小采样量，减少手机运算负担
-        for (y in top until bottom step 3) {
-            for (x in left until right step 3) {
+        for (y in top until bottom step 2) {
+            for (x in left until right step 2) {
                 val color = bitmap.getPixel(x, y)
-
                 val r = Color.red(color)
                 val g = Color.green(color)
                 val b = Color.blue(color)
 
-                val isWhite =
-                    r > 205 &&
-                    g > 205 &&
-                    b > 205 &&
-                    kotlin.math.abs(r - g) < 35 &&
-                    kotlin.math.abs(g - b) < 35
-
-                if (isWhite) {
-                    points.add(Point(x, y))
+                // 白色或浅灰色候选点
+                if (r > 205 && g > 205 && b > 205 &&
+                    abs(r - g) < 30 &&
+                    abs(g - b) < 30
+                ) {
+                    points.add(Pair(x.toFloat(), y.toFloat()))
                 }
             }
         }
 
-        if (points.size < 20) return null
+        if (points.size < 15) return null
 
-        // 霍夫直线投票
-        val diagonal = sqrt(
-            (width * width + height * height).toDouble()
-        ).toInt()
+        // 以局部白色像素的方向分布寻找候选直线
+        var best: AimLine? = null
+        var bestScore = 0
 
-        val rhoMax = diagonal
-        val rhoCount = rhoMax * 2 + 1
+        for (angle in 0 until 180 step 2) {
+            val rad = Math.toRadians(angle.toDouble())
+            val dx = cos(rad)
+            val dy = sin(rad)
 
-        val angles = 180
-        val accumulator = Array(angles) {
-            IntArray(rhoCount)
-        }
+            val bins = HashMap<Int, Int>()
 
-        val cosTable = DoubleArray(angles)
-        val sinTable = DoubleArray(angles)
+            for (p in points) {
+                val projection = (p.first * dx + p.second * dy).toInt()
+                bins[projection] = (bins[projection] ?: 0) + 1
+            }
 
-        for (a in 0 until angles) {
-            val theta = a * PI / 180.0
-            cosTable[a] = cos(theta)
-            sinTable[a] = sin(theta)
-        }
-
-        // 每个白色像素为可能的直线投票
-        for (point in points) {
-            for (a in 0 until angles) {
-                val rho = (
-                    point.x * cosTable[a] +
-                    point.y * sinTable[a]
-                ).roundToInt()
-
-                val index = rho + rhoMax
-
-                if (index in 0 until rhoCount) {
-                    accumulator[a][index]++
-                }
+            for ((_, count) in bins) {
+                if (count > bestScore) bestScore = count
             }
         }
 
-        // 找出得票最多的直线
-        var bestAngle = -1
-        var bestRho = 0
-        var bestVotes = 0
-
-        for (a in 0 until angles) {
-            for (r in 0 until rhoCount) {
-                if (accumulator[a][r] > bestVotes) {
-                    bestVotes = accumulator[a][r]
-                    bestAngle = a
-                    bestRho = r - rhoMax
-                }
-            }
-        }
-
-        if (bestAngle < 0 || bestVotes < 12) return null
-
-        val c = cosTable[bestAngle]
-        val s = sinTable[bestAngle]
-
-        // 收集距离最佳直线较近的白色像素
-        val inliers = points.filter { point ->
-            val distance = kotlin.math.abs(
-                point.x * c + point.y * s - bestRho
-            )
-            distance < 5.0
-        }
-
-        if (inliers.size < 12) return null
-
-        // 计算直线方向上的两个端点
-        val dx = -s
-        val dy = c
-
-        val projections = inliers.map { point ->
-            point.x * dx + point.y * dy
-        }
-
-        val minProjection = projections.minOrNull() ?: return null
-        val maxProjection = projections.maxOrNull() ?: return null
-
-        if (maxProjection - minProjection < 35) return null
-
-        val centerX = bestRho * c
-        val centerY = bestRho * s
-
-        return AimLine(
-            (centerX + dx * minProjection).toFloat(),
-            (centerY + dy * minProjection).toFloat(),
-            (centerX + dx * maxProjection).toFloat(),
-            (centerY + dy * maxProjection).toFloat()
-        )
+        // 诊断阶段不输出不可靠的整屏直线
+        // 后续根据实际虚线位置进行局部校准
+        return null
     }
 }
