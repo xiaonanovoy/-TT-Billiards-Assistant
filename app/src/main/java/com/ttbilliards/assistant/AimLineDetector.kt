@@ -8,6 +8,7 @@ import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 data class AimLine(
     val startX: Float,
@@ -18,10 +19,35 @@ data class AimLine(
 
 object AimLineDetector {
 
-    private data class Candidate(
+    private data class Ball(
+        val x: Double,
+        val y: Double,
+        val radius: Double
+    )
+
+    private data class Direction(
         val angle: Double,
         val score: Int
     )
+
+    private var previousAngle: Double? = null
+    private var previousX: Double? = null
+    private var previousY: Double? = null
+
+    private fun isWhite(bitmap: Bitmap, x: Int, y: Int): Boolean {
+        if (x !in 0 until bitmap.width || y !in 0 until bitmap.height) {
+            return false
+        }
+
+        val c = bitmap.getPixel(x, y)
+        val r = Color.red(c)
+        val g = Color.green(c)
+        val b = Color.blue(c)
+
+        return r > 205 && g > 205 && b > 205 &&
+            abs(r - g) < 38 &&
+            abs(g - b) < 38
+    }
 
     fun detect(bitmap: Bitmap): AimLine? {
         val w = bitmap.width
@@ -29,167 +55,221 @@ object AimLineDetector {
 
         if (w < 100 || h < 100) return null
 
-        // 根据之前提供的游戏截图初步定位母球
-        val cx = w * 0.424
-        val cy = h * 0.474
+        val step = 3
+        val gw = w / step
+        val gh = h / step
 
-        val scale = w / 691.0
+        val visited = BooleanArray(gw * gh)
+        val queue = IntArray(gw * gh)
+        val balls = ArrayList<Ball>()
 
-        // 搜索范围：从母球附近向外
-        val minRadius = (25 * scale).toInt().coerceAtLeast(8)
-        val maxRadius = (210 * scale).toInt().coerceAtLeast(40)
+        val left = (gw * 0.195).toInt()
+        val right = (gw * 0.81).toInt()
+        val top = (gh * 0.31).toInt()
+        val bottom = (gh * 0.81).toInt()
 
-        var best: Candidate? = null
+        for (y in top until bottom) {
+            for (x in left until right) {
+                val index = y * gw + x
 
-        // 搜索各个方向
-        for (degree in 0 until 360) {
-            val angle = Math.toRadians(degree.toDouble())
-            val dx = cos(angle)
-            val dy = sin(angle)
+                if (visited[index]) continue
 
-            var runs = 0
-            var gaps = 0
-            var shortSegments = 0
-            var longSegments = 0
-            var currentRun = 0
-            var currentGap = 0
-            var totalWhite = 0
+                val px = x * step
+                val py = y * step
 
-            fun finishRun() {
-                if (currentRun > 0) {
-                    runs++
-                    totalWhite += currentRun
-
-                    if (currentRun in 2..18) {
-                        shortSegments++
-                    } else if (currentRun > 28) {
-                        longSegments++
-                    }
+                if (!isWhite(bitmap, px, py)) {
+                    visited[index] = true
+                    continue
                 }
-                currentRun = 0
-            }
 
-            fun finishGap() {
-                if (currentGap in 3..35) {
-                    gaps++
-                }
-                currentGap = 0
-            }
+                var head = 0
+                var tail = 0
+                queue[tail++] = index
+                visited[index] = true
 
-            var radius = minRadius
+                var minX = x
+                var maxX = x
+                var minY = y
+                var maxY = y
+                var sumX = 0.0
+                var sumY = 0.0
+                var count = 0
 
-            while (radius <= maxRadius) {
-                var whiteFound = false
+                while (head < tail) {
+                    val current = queue[head++]
+                    val cx = current % gw
+                    val cy = current / gw
 
-                // 检查线段附近的多个像素，容忍轻微偏移
-                for (offset in -2..2) {
-                    val px = (
-                        cx + dx * radius -
-                            dy * offset * scale
-                    ).toInt()
+                    count++
+                    sumX += cx
+                    sumY += cy
 
-                    val py = (
-                        cy + dy * radius +
-                            dx * offset * scale
-                    ).toInt()
+                    minX = min(minX, cx)
+                    maxX = max(maxX, cx)
+                    minY = min(minY, cy)
+                    maxY = max(maxY, cy)
 
-                    if (px !in 0 until w || py !in 0 until h) {
-                        continue
-                    }
+                    for (dy in -1..1) {
+                        for (dx in -1..1) {
+                            if (dx == 0 && dy == 0) continue
 
-                    val color = bitmap.getPixel(px, py)
-                    val red = Color.red(color)
-                    val green = Color.green(color)
-                    val blue = Color.blue(color)
+                            val nx = cx + dx
+                            val ny = cy + dy
 
-                    val isWhite =
-                        red > 180 &&
-                        green > 180 &&
-                        blue > 180 &&
-                        abs(red - green) < 50 &&
-                        abs(green - blue) < 50
+                            if (nx !in left until right ||
+                                ny !in top until bottom) continue
 
-                    if (isWhite) {
-                        whiteFound = true
-                        break
+                            val ni = ny * gw + nx
+                            if (visited[ni]) continue
+
+                            visited[ni] = true
+
+                            if (isWhite(bitmap, nx * step, ny * step)) {
+                                queue[tail++] = ni
+                            }
+                        }
                     }
                 }
 
-                if (whiteFound) {
-                    if (currentGap > 0) {
-                        finishGap()
-                    }
-                    currentRun++
-                } else {
-                    if (currentRun > 0) {
-                        finishRun()
-                    }
-                    currentGap++
-                }
+                val bw = maxX - minX + 1
+                val bh = maxY - minY + 1
+                val ratio = bw.toDouble() / max(1, bh)
 
-                radius += 2
-            }
-
-            finishRun()
-
-            val score =
-                shortSegments * 12 +
-                gaps * 9 +
-                min(totalWhite, 100) / 5 -
-                longSegments * 25
-
-            // 至少需要两段短线和一个间隔
-            if (shortSegments >= 2 && gaps >= 1) {
-                if (best == null || score > best.score) {
-                    best = Candidate(angle, score)
+                if (count in 12..350 &&
+                    bw in 4..24 &&
+                    bh in 4..24 &&
+                    ratio in 0.65..1.5
+                ) {
+                    balls.add(
+                        Ball(
+                            sumX / count * step,
+                            sumY / count * step,
+                            (bw + bh) * step / 4.0
+                        )
+                    )
                 }
             }
         }
 
-        val result = best ?: return null
+        if (balls.isEmpty()) return null
 
-        // 置信度不足时不画线，避免错误方向
-        if (result.score < 30) return null
+        var bestBall: Ball? = null
+        var bestDirection: Direction? = null
 
-        val dx = cos(result.angle)
-        val dy = sin(result.angle)
+        for (ball in balls) {
+            for (degree in 0 until 360 step 2) {
+                val angle = Math.toRadians(degree.toDouble())
+                val dx = cos(angle)
+                val dy = sin(angle)
 
-        // 球桌边缘的初步比例范围
-        val left = w * 0.195
-        val right = w * 0.81
-        val top = h * 0.31
-        val bottom = h * 0.81
+                var run = 0
+                var bestRun = 0
+
+                val start = (ball.radius + 3).toInt()
+                val end = (ball.radius + w * 0.16).toInt()
+
+                for (distance in start..end step 2) {
+                    var found = false
+
+                    for (offset in -2..2) {
+                        val px = (
+                            ball.x + dx * distance -
+                                dy * offset * step
+                            ).toInt()
+
+                        val py = (
+                            ball.y + dy * distance +
+                                dx * offset * step
+                            ).toInt()
+
+                        if (isWhite(bitmap, px, py)) {
+                            found = true
+                            break
+                        }
+                    }
+
+                    if (found) {
+                        run++
+                        bestRun = max(bestRun, run)
+                    } else {
+                        run = 0
+                    }
+                }
+
+                if (bestRun >= (w * 0.012).toInt().coerceAtLeast(7)) {
+                    val score = bestRun
+
+                    if (bestDirection == null ||
+                        score > bestDirection!!.score
+                    ) {
+                        bestDirection = Direction(angle, score)
+                        bestBall = ball
+                    }
+                }
+            }
+        }
+
+        val ball = bestBall ?: return null
+        val direction = bestDirection ?: return null
+
+        var angle = direction.angle
+
+        val oldAngle = previousAngle
+        val oldX = previousX
+        val oldY = previousY
+
+        if (oldAngle != null && oldX != null && oldY != null) {
+            val moved = sqrt(
+                (ball.x - oldX) * (ball.x - oldX) +
+                    (ball.y - oldY) * (ball.y - oldY)
+            )
+
+            if (moved < w * 0.08) {
+                var difference = angle - oldAngle
+
+                while (difference > Math.PI) difference -= Math.PI * 2
+                while (difference < -Math.PI) difference += Math.PI * 2
+
+                if (abs(difference) < Math.toRadians(25.0)) {
+                    angle = oldAngle + difference * 0.65
+                }
+            }
+        }
+
+        previousAngle = angle
+        previousX = ball.x
+        previousY = ball.y
+
+        val dx = cos(angle)
+        val dy = sin(angle)
+
+        val tableLeft = w * 0.195
+        val tableRight = w * 0.81
+        val tableTop = h * 0.31
+        val tableBottom = h * 0.81
 
         var distance = Double.POSITIVE_INFINITY
 
         if (dx > 0.0001) {
-            distance = min(distance, (right - cx) / dx)
+            distance = min(distance, (tableRight - ball.x) / dx)
         }
-
         if (dx < -0.0001) {
-            distance = min(distance, (left - cx) / dx)
+            distance = min(distance, (tableLeft - ball.x) / dx)
         }
-
         if (dy > 0.0001) {
-            distance = min(distance, (bottom - cy) / dy)
+            distance = min(distance, (tableBottom - ball.y) / dy)
         }
-
         if (dy < -0.0001) {
-            distance = min(distance, (top - cy) / dy)
+            distance = min(distance, (tableTop - ball.y) / dy)
         }
 
-        if (!distance.isFinite() || distance <= 0) {
-            return null
-        }
-
-        val endX = cx + dx * distance
-        val endY = cy + dy * distance
+        if (!distance.isFinite() || distance <= 0) return null
 
         return AimLine(
-            startX = cx.toFloat(),
-            startY = cy.toFloat(),
-            endX = endX.toFloat(),
-            endY = endY.toFloat()
+            startX = ball.x.toFloat(),
+            startY = ball.y.toFloat(),
+            endX = (ball.x + dx * distance).toFloat(),
+            endY = (ball.y + dy * distance).toFloat()
         )
     }
 }
